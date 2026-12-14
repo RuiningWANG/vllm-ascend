@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
-from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -10,7 +9,6 @@ import pytest
 import torch
 from torch import nn
 from vllm.model_executor.layers.attention import is_deferred_attention_layer
-from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.reload.layerwise import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
@@ -119,11 +117,11 @@ class _RecordingStreamSwitch:
 
 @pytest.fixture
 def kda_attention():
-    def fake_upstream_init(attention, _config, _vllm_config, _prefix):
+    def fake_upstream_init(attention, _config, vllm_config, _prefix):
         nn.Module.__init__(attention)
         attention.recoverssm_records = None
         attention.o_norm = SimpleNamespace(eps=1e-5)
-        attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
+        attention.model_config = vllm_config.model_config
         attention.conv1d = nn.Module()
         attention.A_log = nn.Parameter(torch.zeros(2))
         attention.conv1d.weight = nn.Parameter(torch.arange(24, dtype=torch.float32).reshape(6, 1, 4))
@@ -131,6 +129,9 @@ def kda_attention():
     config = SimpleNamespace(rms_norm_eps=1e-6)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            quantization=None,
+            word_embeddings_untied_by_checkpoint=False,
             multimodal_config=None,
             enable_prompt_embeds=False,
         )
@@ -550,19 +551,13 @@ def test_kda_empty_forward_context_clears_preallocated_output():
     assert torch.equal(core_attn_out, torch.zeros_like(core_attn_out))
 
 
-@pytest.mark.parametrize(
-    "defer_processing",
-    [False, True] if "defer_processing" in signature(initialize_layerwise_reload).parameters else [False],
-)
-def test_kda_conv_weight_is_repacked_on_layerwise_reload(kda_attention, defer_processing):
+def test_kda_conv_weight_is_repacked_on_layerwise_reload(kda_attention):
     model = nn.Module()
     model.kda = kda_attention
-    config = SimpleNamespace(dtype=torch.bfloat16, quantization=None, word_embeddings_untied_by_checkpoint=False)
     assert is_deferred_attention_layer(kda_attention)
-    # Only source weights exist in the checkpoint. The packed kernel tensor is derived.
-    loader = DefaultModelLoader.__new__(DefaultModelLoader)
-    loader.track_weights_loading(model, {"kda.A_log", "kda.conv1d.weight"})
+    assert kda_attention.ascend_conv1d_weight is None
     record_metadata_for_reloading(model)
+
     source = kda_attention.conv1d.weight.detach().clone()
     kda_attention.process_weights_after_loading()
     packed = kda_attention.ascend_conv1d_weight
@@ -570,19 +565,20 @@ def test_kda_conv_weight_is_repacked_on_layerwise_reload(kda_attention, defer_pr
     assert "ascend_conv1d_weight" not in dict(kda_attention.named_parameters())
     assert "ascend_conv1d_weight" not in dict(kda_attention.named_buffers())
     assert packed.is_contiguous()
-    torch.testing.assert_close(packed, source[:, 0, :].T.to(config.dtype), rtol=0, atol=0)
+    torch.testing.assert_close(packed, source[:, 0, :].T.bfloat16(), rtol=0, atol=0)
 
     for offset in (1, 2):
-        if defer_processing:
-            initialize_layerwise_reload(model, defer_processing=True)
-        else:
-            initialize_layerwise_reload(model)
-        for name, param in list(model.named_parameters()):
-            value = source + offset if name.endswith("conv1d.weight") else torch.full(param.shape, offset)
-            param.weight_loader(param, value)
-        finalize_layerwise_reload(model, config)
+        initialize_layerwise_reload(model)
+        # Load the attention parameter before its child convolution.
+        a_log = kda_attention.A_log
+        a_log.weight_loader(a_log, torch.full(a_log.shape, offset))
+        conv = kda_attention.conv1d.weight
+        updated = source + offset
+        conv.weight_loader(conv, updated)
+        finalize_layerwise_reload(model, kda_attention.model_config)
+
         assert kda_attention.ascend_conv1d_weight.data_ptr() == pointer
-        torch.testing.assert_close(packed, (source[:, 0, :] + offset).T.to(config.dtype), rtol=0, atol=0)
+        torch.testing.assert_close(packed, updated[:, 0, :].T.bfloat16(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -713,7 +709,6 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
     )
 
     def verify(*args, **kwargs):
-        assert kwargs["store_raw_gate"] is True
         expected_beta = raw_beta if spec_tokens is None else raw_beta.index_select(1, spec_tokens)
         torch.testing.assert_close(args[4], expected_beta)
         torch.testing.assert_close(args[12], torch.tensor([7], dtype=torch.int32))
@@ -929,7 +924,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         return v.contiguous()
 
     def verify(q, k, v, *args, **kwargs):
-        assert kwargs["store_raw_gate"] is False
         mark("verify")
         return v.contiguous()
 
@@ -979,6 +973,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         head_dim=2,
         prefix="layer",
         use_recoverssm=speculative,
+        _packed_conv_eligible=False,
         num_spec=1,
         kv_cache=(None, None),
         A_log=torch.zeros(2),

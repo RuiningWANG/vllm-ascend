@@ -46,6 +46,7 @@ class RequestTracker:
 
     # The number of tokens that has been savd
     num_saved_tokens: int = 0
+    shared_pool_prefix_end: int = 0
 
     # The token ids that has been scheduled so far
     # NOTE: This field will only be used when you enable kv-event
@@ -173,6 +174,7 @@ class RequestTracker:
         save_partial_block: bool = False,
         hash_block_size: int | None = None,
         enable_partial_hash_hits: bool = False,
+        allow_save_with_load: bool = False,
     ) -> SaveDecision:
         """Compute one step's save boundaries without advancing request state."""
         target_token_len = self.token_len
@@ -220,8 +222,9 @@ class RequestTracker:
             and not should_save_partial_block
             and not publish_partial_tail
         )
-        # Reuse snapshots can require a load and a save in the same step.
-        if can_load and not save_partial_block:
+        # Reuse snapshots and synchronous layerwise steps can load a hit prefix
+        # and save the newly computed suffix in the same step.
+        if can_load and not save_partial_block and not allow_save_with_load:
             skip_save = True
         return SaveDecision(
             target_token_len=target_token_len,

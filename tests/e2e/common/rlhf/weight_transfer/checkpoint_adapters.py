@@ -266,8 +266,8 @@ def expand_minimax_m3_params(name: str, shape: tuple[int, ...]) -> list[tuple[st
 def _kimi_k3_attention_shapes(config: Any, layer: int, attention: str) -> Iterator[tuple[str, tuple[int, ...]]]:
     hidden = config.hidden_size
     linear = config.linear_attn_config
-    projection = linear["num_heads"] * linear["head_dim"]
     if layer in linear["kda_layers"]:
+        projection = linear["num_heads"] * linear["head_dim"]
         assert linear["use_full_rank_gate"], "The reduced Kimi-K3 case uses g_proj"
         yield attention + "A_log", (linear["num_heads"],)
         yield attention + "dt_bias", (projection,)
@@ -297,6 +297,33 @@ def _kimi_k3_attention_shapes(config: Any, layer: int, attention: str) -> Iterat
             yield attention + "g_proj.weight", (output_dim, hidden)
 
 
+def _kimi_k3_mlp_shapes(config: Any, index: int, prefix: str) -> Iterator[tuple[str, tuple[int, ...]]]:
+    hidden = config.hidden_size
+    if index < config.first_k_dense_replace or index % config.moe_layer_freq != 0:
+        yield prefix + "mlp.gate_proj.weight", (config.intermediate_size, hidden)
+        yield prefix + "mlp.up_proj.weight", (config.intermediate_size, hidden)
+        yield prefix + "mlp.down_proj.weight", (hidden, config.intermediate_size)
+        return
+
+    moe = prefix + "block_sparse_moe."
+    routed_hidden = config.routed_expert_hidden_size
+    yield moe + "gate.weight", (config.num_experts, hidden)
+    yield moe + "gate.e_score_correction_bias", (config.num_experts,)
+    for expert in range(config.num_experts):
+        base = moe + f"experts.{expert}."
+        yield base + "w1.weight", (config.moe_intermediate_size, routed_hidden)
+        yield base + "w2.weight", (routed_hidden, config.moe_intermediate_size)
+        yield base + "w3.weight", (config.moe_intermediate_size, routed_hidden)
+    shared = config.moe_intermediate_size * config.num_shared_experts
+    yield moe + "shared_experts.gate_proj.weight", (shared, hidden)
+    yield moe + "shared_experts.up_proj.weight", (shared, hidden)
+    yield moe + "shared_experts.down_proj.weight", (hidden, shared)
+    yield moe + "routed_expert_down_proj.weight", (routed_hidden, hidden)
+    yield moe + "routed_expert_up_proj.weight", (hidden, routed_hidden)
+    if config.latent_moe_use_norm:
+        yield moe + "routed_expert_norm.weight", (routed_hidden,)
+
+
 def kimi_k3_parameter_shapes(config: Any) -> Iterator[tuple[str, tuple[int, ...]]]:
     """Match the reduced Kimi-K3 text checkpoint order without importing training kernels."""
     hidden = config.hidden_size
@@ -308,30 +335,9 @@ def kimi_k3_parameter_shapes(config: Any) -> Iterator[tuple[str, tuple[int, ...]
 
     for index in range(config.num_hidden_layers):
         prefix = f"model.layers.{index}."
+        # Attention layer IDs start at 1, while checkpoint names start at 0.
         yield from _kimi_k3_attention_shapes(config, index + 1, prefix + "self_attn.")
-
-        if index >= config.first_k_dense_replace and index % config.moe_layer_freq == 0:
-            moe = prefix + "block_sparse_moe."
-            routed_hidden = config.routed_expert_hidden_size
-            yield moe + "gate.weight", (config.num_experts, hidden)
-            yield moe + "gate.e_score_correction_bias", (config.num_experts,)
-            for expert in range(config.num_experts):
-                base = moe + f"experts.{expert}."
-                yield base + "w1.weight", (config.moe_intermediate_size, routed_hidden)
-                yield base + "w2.weight", (routed_hidden, config.moe_intermediate_size)
-                yield base + "w3.weight", (config.moe_intermediate_size, routed_hidden)
-            shared = config.moe_intermediate_size * config.num_shared_experts
-            yield moe + "shared_experts.gate_proj.weight", (shared, hidden)
-            yield moe + "shared_experts.up_proj.weight", (shared, hidden)
-            yield moe + "shared_experts.down_proj.weight", (hidden, shared)
-            yield moe + "routed_expert_down_proj.weight", (routed_hidden, hidden)
-            yield moe + "routed_expert_up_proj.weight", (hidden, routed_hidden)
-            if config.latent_moe_use_norm:
-                yield moe + "routed_expert_norm.weight", (routed_hidden,)
-        else:
-            yield prefix + "mlp.gate_proj.weight", (config.intermediate_size, hidden)
-            yield prefix + "mlp.up_proj.weight", (config.intermediate_size, hidden)
-            yield prefix + "mlp.down_proj.weight", (hidden, config.intermediate_size)
+        yield from _kimi_k3_mlp_shapes(config, index, prefix)
 
         for name in ("input_layernorm", "post_attention_layernorm"):
             yield prefix + name + ".weight", (hidden,)
